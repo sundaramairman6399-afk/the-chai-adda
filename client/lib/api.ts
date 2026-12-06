@@ -1,6 +1,5 @@
-
 // client/lib/api.ts
-// Centralised Axios client with token refresh logic
+// Centralised Axios client with cookie-backed refresh-token rotation.
 
 import axios, { AxiosError, InternalAxiosRequestConfig } from "axios";
 
@@ -8,11 +7,10 @@ const BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api";
 
 const api = axios.create({
   baseURL: BASE_URL,
-  withCredentials: true, // send cookies (refresh token)
+  withCredentials: true,
   headers: { "Content-Type": "application/json" },
 });
 
-// ── Attach access token from memory/localStorage to every request ──
 api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   if (typeof window !== "undefined") {
     const token = localStorage.getItem("chai_access_token");
@@ -21,7 +19,6 @@ api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   return config;
 });
 
-// ── Refresh access token on 401 and retry original request ──
 let isRefreshing = false;
 let failedQueue: { resolve: (v: string) => void; reject: (e: unknown) => void }[] = [];
 
@@ -33,9 +30,17 @@ const processQueue = (error: unknown, token: string | null = null) => {
 api.interceptors.response.use(
   (response) => response,
   async (error: AxiosError) => {
-    const original = error.config as InternalAxiosRequestConfig & { _retry?: boolean };
+    const original = error.config as (InternalAxiosRequestConfig & { _retry?: boolean }) | undefined;
+    if (!original) return Promise.reject(error);
 
-    if (error.response?.status === 401 && !original._retry && original.url !== "/auth/refresh") {
+    const url = original.url || "";
+    const isAuthEntryRequest = [
+      "/auth/login", "/auth/register", "/auth/forgot-password",
+      "/auth/reset-password", "/auth/verify-email",
+    ].some((path) => url.includes(path));
+
+    if (error.response?.status === 401 && !original._retry &&
+        !url.includes("/auth/refresh") && !isAuthEntryRequest) {
       if (isRefreshing) {
         return new Promise<string>((resolve, reject) => {
           failedQueue.push({ resolve, reject });
@@ -47,10 +52,12 @@ api.interceptors.response.use(
 
       original._retry = true;
       isRefreshing = true;
-
       try {
         const { data } = await api.post("/auth/refresh");
         const newToken = data.accessToken;
+        if (typeof newToken !== "string" || !newToken) {
+          throw new Error("The refresh endpoint did not return an access token.");
+        }
         localStorage.setItem("chai_access_token", newToken);
         processQueue(null, newToken);
         original.headers.Authorization = `Bearer ${newToken}`;
@@ -58,14 +65,17 @@ api.interceptors.response.use(
       } catch (refreshError) {
         processQueue(refreshError, null);
         localStorage.removeItem("chai_access_token");
-        // Redirect to login only in browser
-        if (typeof window !== "undefined") window.location.href = "/login";
+        if (typeof window !== "undefined") {
+          const loginPath = window.location.pathname.startsWith("/admin")
+            ? "/admin/login"
+            : "/login";
+          if (window.location.pathname !== loginPath) window.location.href = loginPath;
+        }
         return Promise.reject(refreshError);
       } finally {
         isRefreshing = false;
       }
     }
-
     return Promise.reject(error);
   }
 );
@@ -76,13 +86,8 @@ export function getApiErrorMessage(
 ): string {
   if (axios.isAxiosError(error)) {
     const data = error.response?.data;
-    if (
-      data &&
-      typeof data === "object" &&
-      "message" in data &&
-      typeof data.message === "string" &&
-      data.message.trim()
-    ) {
+    if (data && typeof data === "object" && "message" in data &&
+        typeof data.message === "string" && data.message.trim()) {
       return data.message;
     }
     if (!error.response) {
